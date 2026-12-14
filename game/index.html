@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>LOWTIDE RELICS — Mancing Pasar Tenggelam</title>
+<style>
+ html,body{margin:0;height:100%;background:#0b1226;overflow:hidden;font-family:system-ui,Segoe UI,Arial,sans-serif}
+ #wrap{height:100%;display:flex;align-items:center;justify-content:center;background:radial-gradient(1200px 600px at 50% 20%,#1d3358,#0b1226)}
+ canvas{width:min(100vw,177.78vh);height:auto;aspect-ratio:16/9;display:block;touch-action:none;box-shadow:0 18px 60px #000a;border-radius:6px}
+</style></head><body>
+<div id="wrap"><canvas id="c" width="960" height="540" aria-label="Lowtide Relics fishing game"></canvas></div>
+<script>
+"use strict";
+/* LOWTIDE RELICS — in-window build, one file, zero network. */
+// === LOGIC START ===
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const SPECIES=[
+ {id:"lentera",name:"Ikan Lentera",zone:"Dangkal",base:10,w:46,rarity:"Umum",color:"#ffd166",kg:[0.2,0.9]},
+ {id:"belanak",name:"Belanak Atap",zone:"Dangkal",base:15,w:34,rarity:"Umum",color:"#9be7ff",kg:[0.3,1.2]},
+ {id:"koi",name:"Koi Pasar",zone:"Dangkal",base:30,w:20,rarity:"Langka",color:"#ff8c69",kg:[0.8,2.4]},
+ {id:"lele",name:"Lele Menara",zone:"Tengah",base:25,w:46,rarity:"Umum",color:"#7ee0b8",kg:[0.6,2.0]},
+ {id:"pari",name:"Pari Gang",zone:"Tengah",base:45,w:34,rarity:"Langka",color:"#c3a6ff",kg:[1.2,3.6]},
+ {id:"barakuda",name:"Barakuda Kanal",zone:"Tengah",base:70,w:20,rarity:"Langka",color:"#e8f4ff",kg:[1.5,4.5]},
+ {id:"angler",name:"Anglerfish Sumur",zone:"Dalam",base:90,w:97,rarity:"Langka",color:"#5ef2d6",kg:[2.0,6.0]},
+ {id:"naga",name:"Naga Air Mini",zone:"Dalam",base:160,w:3,rarity:"Legenda",color:"#ff6b5e",kg:[3.0,8.0]},
+ {id:"kunci",name:"Kunci Menara",zone:"Relik",base:80,w:34,rarity:"Relik",color:"#ffb347",kg:[0.4,0.8]},
+ {id:"lonceng",name:"Lonceng Kecil",zone:"Relik",base:110,w:33,rarity:"Relik",color:"#ffe08a",kg:[0.8,1.6]},
+ {id:"peta",name:"Peta Basah",zone:"Relik",base:140,w:33,rarity:"Relik",color:"#f4e3b2",kg:[0.1,0.3]}];
+const BAITS=[{id:"cacing",name:"Cacing",desc:"seimbang"},{id:"kunang",name:"Kunang",desc:"gigitan cepat"},{id:"besi",name:"Umpan Besi",desc:"tier atas +40%"}];
+const TIDES=["Surut","Naik","Pasang","Purnama"];
+function clamp(v,a,b){return v<a?a:v>b?b:v}
+function castLanding(angle,power){
+  const a=clamp(angle,25,70),p=clamp(power,0,100);
+  const dist=(40+p*4.2)*(0.75+0.45*Math.sin(2*a*Math.PI/180));
+  const x=Math.round(215+dist);
+  const zone=x<475?"Dangkal":x<700?"Tengah":"Dalam";
+  return {x,zone,dist:Math.round(dist)};
+}
+function pickSpecies(zone,bait,perfect,rng,tide){
+  tide=tide||0;
+  if(rng()<0.05){const r=SPECIES.filter(s=>s.zone==="Relik");let tot=0;for(const s of r)tot+=s.w;let v=rng()*tot;
+    for(const s of r){v-=s.w;if(v<=0)return s}return r[r.length-1]}
+  const pool=SPECIES.filter(s=>s.zone===zone);
+  const weights=pool.map((s,i)=>{
+    let w=s.w;
+    if(i===pool.length-1){ if(perfect)w*=1.5; if(bait==="besi")w*=1.4; if(bait==="kunang")w*=0.55; w*=1+tide*0.02/0.03*0.1; }
+    if(i===0&&bait==="kunang")w*=1.5;
+    return w;
+  });
+  let tot=0;for(const w of weights)tot+=w;let v=rng()*tot;
+  for(let i=0;i<pool.length;i++){v-=weights[i];if(v<=0)return pool[i]}
+  return pool[pool.length-1];
+}
+function comboMult(streak){return streak>=4?1.6:streak===3?1.4:streak===2?1.2:1.0}
+function scoreCatch(base,kg,perfect,streak){
+  const wMult=1+Math.round(kg*10)/100; // 1 + (kg/10 rounded to 0.1)
+  return Math.round(base*wMult*(perfect?1.5:1)*comboMult(streak));
+}
+function biteWindow(ms){return ms<=450?"perfect":ms<=900?"normal":"miss"}
+function updateTension(t,holding,surging,dt){
+  let d=holding?30:-38; if(surging)d+=18;
+  return clamp(t+d*dt,0,100);
+}
+function biteDelay(bait,rng){let d=0.8+rng()*1.7;if(bait==="kunang")d*=0.6;if(bait==="besi")d*=1.4;return d}
+// === LOGIC END ===
+
+const cv=document.getElementById("c"),ctx=cv.getContext("2d");
+const W=960,H=540;
+const seedParam=new URLSearchParams(location.search).get("seed");
+let seed=seedParam!==null?parseInt(seedParam,10)||20261213:20261213;
+let rng=mulberry32(seed);
+const deco=mulberry32(777);
+const stars=Array.from({length:110},()=>({x:deco()*W,y:deco()*250,r:deco()*1.6+0.4,tw:deco()*6.28}));
+const bubbles=Array.from({length:36},()=>({x:deco()*W,y:deco()*160,r:deco()*3+1,s:deco()*14+6}));
+let G;
+function freshState(){
+  rng=mulberry32(seed);
+  return {state:"aim",t:0,angle:46,power:0,powerDir:1,score:0,castsLeft:12,combo:0,tide:0,
+   bait:"cacing",paused:false,muted:false,titleT:2.2,msg:"",msgT:0,shake:0,
+   bobber:null,flight:null,waitT:0,biteAt:0,biteT:0,species:null,kg:0,perfect:false,zone:"Dangkal",
+   tension:45,fishDist:100,overT:0,underT:0,surgeT:2.4,surgePhase:"none",surgePhaseT:0,
+   card:null,cardT:0,log:[],caught:{},best:null,particles:[],ripples:[],holding:false,
+   ambient:Array.from({length:9},(_,i)=>({x:290+i*72+deco()*30,y:398+(i%3)*30,v:(i%2? -1:1)*(14+deco()*16),s:0.42+deco()*0.42,ph:deco()*6.28}))};
+}
+G=freshState();
+const waterY=()=>348-G.tide*18;
+const rodTip=()=>({x:238,y:238});
+let AC=null;
+function beep(f,d,type,g){if(G.muted)return;try{AC=AC||new(window.AudioContext||window.webkitAudioContext)();
+ const o=AC.createOscillator(),gn=AC.createGain();o.type=type||"sine";o.frequency.value=f;
+ gn.gain.setValueAtTime(g||0.08,AC.currentTime);gn.gain.exponentialRampToValueAtTime(0.001,AC.currentTime+d);
+ o.connect(gn);gn.connect(AC.destination);o.start();o.stop(AC.currentTime+d);}catch(e){}}
+function splash(x,y,n,col){for(let i=0;i<(n||22);i++){const a=rng()*Math.PI-Math.PI;G.particles.push({x,y,vx:Math.cos(a)*(30+rng()*90),vy:Math.sin(a)*(60+rng()*130),life:0.7+rng()*0.5,col:col||"#bfefff",r:1.5+rng()*2.5})}
+ G.ripples.push({x,y,r:6,a:0.8});G.ripples.push({x,y,r:2,a:0.9});}
+function say(m){G.msg=m;G.msgT=2.4}
+function startPower(){if(G.state==="aim"&&G.castsLeft>0){G.state="power";G.power=0;G.powerDir=1}}
+function releaseCast(){
+  if(G.state!=="power")return;
+  const land=castLanding(G.angle,G.power);G.zone=land.zone;G.castsLeft--;
+  const tip=rodTip();
+  G.flight={x0:tip.x,y0:tip.y,x1:land.x,y1:waterY()+6,t:0,dur:0.75+G.power/220,h:90+G.angle*2.2};
+  G.state="flight";beep(520,0.12,"triangle",0.05);
+}
+function landBobber(){
+  const f=G.flight;G.bobber={x:f.x1,y:f.y1};G.flight=null;G.state="wait";
+  G.species=pickSpecies(G.zone,G.bait,false,rng,G.tide);
+  G.kg=+(G.species.kg[0]+rng()*(G.species.kg[1]-G.species.kg[0])).toFixed(1);
+  G.waitT=biteDelay(G.bait,rng);G.biteT=0;splash(f.x1,f.y1,26);beep(180,0.25,"sine",0.1);
+  say("Umpan di zona "+G.zone+" — bayangan mendekat…");
+}
+function triggerBite(){if(G.state!=="wait")return;G.state="bite";G.biteAt=G.t;beep(980,0.15,"square",0.06);splash(G.bobber.x,G.bobber.y,14,"#ffe08a")}
+function hook(){
+  const ms=(G.t-G.biteAt)*1000,kind=biteWindow(ms);
+  if(kind==="miss"){miss("Terlambat! Ikan kabur.");return}
+  G.perfect=kind==="perfect";
+  if(G.perfect){ // perfect shifts tier up: re-pick with perfect weighting half the time upgrade
+    const up=pickSpecies(G.zone,G.bait,true,rng,G.tide);
+    if(up.base>G.species.base){G.species=up;G.kg=+(up.kg[0]+rng()*(up.kg[1]-up.kg[0])).toFixed(1)}
+  }
+  G.state="reel";G.tension=G.perfect?32:48;G.fishDist=100;G.overT=0;G.underT=0;
+  G.surgeT=1.8+rng()*1.4;G.surgePhase="none";
+  say(G.perfect?"PERFECT HOOK! ×1,5":"Kena! Jaga tension di zona hijau.");
+  beep(G.perfect?1320:760,0.22,"triangle",0.09);
+}
+function miss(reason){
+  G.combo=0;G.state="miss";G.cardT=1.25;G.card={miss:true,title:reason};G.shake=6;
+  G.log.unshift("✗ "+reason);beep(140,0.35,"sawtooth",0.06);
+}
+function caught(){
+  G.combo++;const pts=scoreCatch(G.species.base,G.kg,G.perfect,G.combo);
+  G.score+=pts;G.caught[G.species.id]=true;
+  const entry={name:G.species.name,kg:G.kg,pts,rarity:G.species.rarity,color:G.species.color,perfect:G.perfect};
+  if(!G.best||pts>G.best.pts)G.best=entry;
+  G.log.unshift("🎣 "+entry.name+" "+entry.kg.toFixed(1)+"kg +"+pts);
+  if(G.tide<3)G.tide++;
+  G.state="catch";G.cardT=2.3;G.card=entry;
+  splash(G.bobber?G.bobber.x:300,waterY(),40,"#ffd166");
+  beep(880,0.18,"triangle",0.09);setTimeout(()=>beep(1174,0.25,"triangle",0.09),130);
+}
+function nextCast(){
+  G.card=null;G.bobber=null;G.species=null;G.perfect=false;
+  if(G.castsLeft<=0){G.state="end"}else{G.state="aim";G.power=0}
+}
+function press(){
+  if(G.paused)return;
+  if(G.state==="aim")startPower();
+  else if(G.state==="bite")hook();
+  else if(G.state==="catch"||G.state==="miss"){if(G.cardT<1.4)nextCast()}
+  else if(G.state==="end"){G=freshState()}
+  G.holding=true;
+}
+function release(){
+  G.holding=false;
+  if(G.state==="power")releaseCast();
+}
+function update(dt){
+  if(G.paused)return;
+  G.t+=dt;if(G.titleT>0)G.titleT-=dt;if(G.msgT>0)G.msgT-=dt;if(G.shake>0)G.shake=Math.max(0,G.shake-dt*22);
+  for(const a of G.ambient){a.x+=a.v*dt;if(a.x>950)a.x=260;if(a.x<250)a.x=940;a.ph+=dt*6}
+  for(const b of bubbles){b.y-=b.s*dt;if(b.y<0)b.y=170}
+  G.particles=G.particles.filter(p=>{p.life-=dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=340*dt;return p.life>0});
+  G.ripples=G.ripples.filter(r=>{r.r+=46*dt;r.a-=dt*0.9;return r.a>0});
+  if(G.state==="power"){G.power+=G.powerDir*dt*(100/0.55);if(G.power>=100){G.power=100;G.powerDir=-1}if(G.power<=0){G.power=0;G.powerDir=1}}
+  else if(G.state==="flight"){const f=G.flight;f.t+=dt/f.dur;if(f.t>=1)landBobber()}
+  else if(G.state==="wait"){G.waitT-=dt;if(G.waitT<=0)triggerBite()}
+  else if(G.state==="bite"){if((G.t-G.biteAt)*1000>900)miss("Ikan kabur — gigitan lewat.")}
+  else if(G.state==="reel"){
+    // surge cycle: telegraph 0.45s -> surge 0.9s
+    G.surgeT-=dt;
+    if(G.surgePhase==="none"&&G.surgeT<=0){G.surgePhase="warn";G.surgePhaseT=0.45;beep(300,0.12,"square",0.05)}
+    else if(G.surgePhase==="warn"){G.surgePhaseT-=dt;if(G.surgePhaseT<=0){G.surgePhase="surge";G.surgePhaseT=0.9;G.shake=Math.max(G.shake,3)}}
+    else if(G.surgePhase==="surge"){G.surgePhaseT-=dt;if(G.surgePhaseT<=0){G.surgePhase="none";G.surgeT=2.0+rng()*1.5}}
+    const surging=G.surgePhase==="surge";
+    G.tension=updateTension(G.tension,G.holding,surging,dt);
+    const rare=G.species.rarity==="Legenda"||G.species.rarity==="Relik";
+    const speed=rare?11.5:G.species.rarity==="Langka"?13.5:16;
+    const inGreen=G.tension>=35&&G.tension<=75;
+    if(G.holding)G.fishDist-=speed*(inGreen?1.15:0.75)*dt;else G.fishDist+=5*dt;
+    G.fishDist=clamp(G.fishDist,0,112);
+    if(G.tension>90){G.overT+=dt;G.shake=Math.max(G.shake,2.5)}else G.overT=Math.max(0,G.overT-dt*2);
+    if(G.tension<15)G.underT+=dt;else G.underT=Math.max(0,G.underT-dt*2);
+    if(G.overT>=0.6)miss("TALI PUTUS! Tension >90 terlalu lama.");
+    else if(G.underT>=1.2)miss("Ikan lepas — tali terlalu kendur.");
+    else if(G.fishDist>=112)miss("Ikan lari ke dalam gang kota.");
+    else if(G.fishDist<=0)caught();
+  }
+  else if(G.state==="catch"||G.state==="miss"){G.cardT-=dt;if(G.cardT<=0)nextCast()}
+}
+/* ---------- render ---------- */
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r)}
+function panel(x,y,w,h){ctx.fillStyle="rgba(8,18,38,.78)";rr(x,y,w,h,10);ctx.fill();ctx.strokeStyle="rgba(255,179,71,.55)";ctx.lineWidth=1.5;ctx.stroke()}
+function txt(s,x,y,size,col,align,bold){ctx.font=(bold===false?"600 ":"800 ")+size+"px system-ui,Arial";ctx.fillStyle=col||"#fff";ctx.textAlign=align||"left";ctx.textBaseline="middle";ctx.fillText(s,x,y)}
+function drawFishShape(x,y,s,col,flip,wag,alpha){
+  ctx.save();ctx.translate(x,y);ctx.scale((flip?-1:1)*s,s);ctx.globalAlpha=alpha===undefined?1:alpha;
+  ctx.fillStyle=col;ctx.beginPath();ctx.ellipse(0,0,26,11,0,0,6.29);ctx.fill();
+  ctx.beginPath();const w=Math.sin(wag)*7;ctx.moveTo(-24,0);ctx.lineTo(-40,-13+w);ctx.lineTo(-40,13+w);ctx.closePath();ctx.fill();
+  ctx.beginPath();ctx.moveTo(-2,-10);ctx.lineTo(8,-20);ctx.lineTo(14,-9);ctx.closePath();ctx.fill();
+  ctx.fillStyle="#0b1226";ctx.beginPath();ctx.arc(16,-3,3,0,6.29);ctx.fill();
+  ctx.strokeStyle="rgba(255,255,255,.5)";ctx.lineWidth=2;ctx.beginPath();ctx.arc(8,0,9,-1,1);ctx.stroke();
+  ctx.restore();
+}
+function lantern(x,y,s,ph){const sway=Math.sin(G.t*1.6+ph)*5;ctx.strokeStyle="#2b1c10";ctx.lineWidth=2;
+ ctx.beginPath();ctx.moveTo(x,y-34*s);ctx.lineTo(x+sway,y);ctx.stroke();
+ const g=ctx.createRadialGradient(x+sway,y+8*s,2,x+sway,y+8*s,44*s);g.addColorStop(0,"rgba(255,179,71,.85)");g.addColorStop(1,"rgba(255,179,71,0)");
+ ctx.fillStyle=g;ctx.beginPath();ctx.arc(x+sway,y+8*s,44*s,0,6.29);ctx.fill();
+ ctx.fillStyle="#ffb347";rr(x+sway-9*s,y-4*s,18*s,24*s,6*s);ctx.fill();ctx.fillStyle="#ff8c42";rr(x+sway-9*s,y+4*s,18*s,4*s,2);ctx.fill();}
+function draw(){
+  ctx.save();
+  if(G.shake>0)ctx.translate((Math.sin(G.t*70)*G.shake),(Math.cos(G.t*63)*G.shake*0.6));
+  const sky=ctx.createLinearGradient(0,0,0,360);sky.addColorStop(0,"#16233f");sky.addColorStop(1,"#2a4a6b");
+  ctx.fillStyle=sky;ctx.fillRect(-10,-10,W+20,H+20);
+  for(const s of stars){ctx.globalAlpha=0.45+0.55*Math.abs(Math.sin(G.t*1.3+s.tw));ctx.fillStyle="#fff7dd";ctx.beginPath();ctx.arc(s.x,s.y,s.r,0,6.29);ctx.fill()}
+  ctx.globalAlpha=1;
+  // moon
+  const mg=ctx.createRadialGradient(812,86,10,812,86,120);mg.addColorStop(0,"rgba(255,240,200,.55)");mg.addColorStop(1,"rgba(255,240,200,0)");
+  ctx.fillStyle=mg;ctx.beginPath();ctx.arc(812,86,120,0,6.29);ctx.fill();
+  ctx.fillStyle="#f7ead0";ctx.beginPath();ctx.arc(812,86,46,0,6.29);ctx.fill();
+  ctx.fillStyle="#e8d5ae";for(const[cx,cy,cr]of[[795,72,9],[828,98,7],[806,104,5]]){ctx.beginPath();ctx.arc(cx,cy,cr,0,6.29);ctx.fill()}
+  // tilted clock tower + roofs silhouette
+  ctx.fillStyle="#101c33";
+  ctx.save();ctx.translate(668,348);ctx.rotate(-0.055);ctx.fillRect(-34,-238,68,238);
+  ctx.beginPath();ctx.moveTo(-44,-238);ctx.lineTo(0,-292);ctx.lineTo(44,-238);ctx.closePath();ctx.fill();
+  ctx.fillStyle="#f7ead0";ctx.beginPath();ctx.arc(0,-196,25,0,6.29);ctx.fill();
+  ctx.strokeStyle="#16233f";ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(0,-196);ctx.lineTo(0,-214);ctx.moveTo(0,-196);ctx.lineTo(14,-188);ctx.stroke();
+  ctx.fillStyle="#ffb347";for(let i=0;i<4;i++)ctx.fillRect(-18,-150+i*36,12,16),ctx.fillRect(8,-132+i*36,12,16);
+  ctx.restore();
+  ctx.fillStyle="#13233f";
+  const roofs=[[0,300,150,60],[120,322,170,44],[430,318,180,48],[720,310,240,56],[300,336,150,34]];
+  for(const[x,y,w,h]of roofs){ctx.beginPath();ctx.moveTo(x-8,y);ctx.lineTo(x+w/2,y-h);ctx.lineTo(x+w+8,y);ctx.lineTo(x+w,y+70);ctx.lineTo(x,y+70);ctx.closePath();ctx.fill()}
+  ctx.fillStyle="#ffb347";for(let i=0;i<26;i++){const wx=(i*137)%940+8,wy=300+(i*53)%44;ctx.globalAlpha=0.5+0.5*Math.sin(G.t*2+i);ctx.fillRect(wx,wy,7,9)}
+  ctx.globalAlpha=1;
+  lantern(120,268,1,0);lantern(392,282,0.8,2);lantern(872,262,1.1,4);
+  // bridge
+  ctx.strokeStyle="#0d1830";ctx.lineWidth=10;ctx.beginPath();ctx.moveTo(430,348);ctx.quadraticCurveTo(560,306,700,348);ctx.stroke();
+  ctx.lineWidth=3;for(let i=0;i<=8;i++){const bx=440+i*32;ctx.beginPath();ctx.moveTo(bx,340-Math.sin(i/8*Math.PI)*26);ctx.lineTo(bx,356);ctx.stroke()}
+  // water
+  const wy=waterY();
+  const wg=ctx.createLinearGradient(0,wy,0,H);wg.addColorStop(0,"rgba(20,96,110,.92)");wg.addColorStop(1,"#0e3a45");
+  ctx.fillStyle=wg;ctx.beginPath();ctx.moveTo(0,H);ctx.lineTo(0,wy);
+  for(let x=0;x<=W;x+=16)ctx.lineTo(x,wy+Math.sin(x/46+G.t*2.2)*3.2);
+  ctx.lineTo(W,H);ctx.closePath();ctx.fill();
+  // depth zone bands + labels
+  const zones=[[215,475,"Dangkal","rgba(255,209,102,.10)"],[475,700,"Tengah","rgba(94,242,214,.08)"],[700,960,"Dalam","rgba(255,107,94,.10)"]];
+  for(const[x1,x2,name,col]of zones){ctx.fillStyle=col;ctx.fillRect(x1,wy+4,x2-x1,H-wy);
+    txt(name.toUpperCase(),(x1+x2)/2,wy+18,11,"rgba(255,255,255,.55)","center")}
+  ctx.strokeStyle="rgba(255,255,255,.25)";ctx.setLineDash([4,6]);
+  for(const zx of[475,700]){ctx.beginPath();ctx.moveTo(zx,wy+6);ctx.lineTo(zx,H-58);ctx.stroke()}ctx.setLineDash([]);
+  // moon reflection
+  ctx.fillStyle="rgba(247,234,208,.16)";
+  for(let i=0;i<12;i++){const ry=wy+14+i*12,rw=40-i*2+Math.sin(G.t*3+i)*10;ctx.fillRect(812-rw/2,ry,rw,2.5)}
+  // ambient fish shadows (honest telegraph)
+  for(const a of G.ambient)drawFishShape(a.x,Math.max(a.y,wy+44),a.s,"rgba(6,24,36,.6)",a.v<0,a.ph,0.62);
+  for(const b of bubbles){ctx.strokeStyle="rgba(190,240,255,.5)";ctx.lineWidth=1;ctx.beginPath();ctx.arc(b.x,wy+24+b.y%130,b.r,0,6.29);ctx.stroke()}
+  // boat + fisher
+  const bobY=Math.sin(G.t*1.8)*3;
+  ctx.fillStyle="#5a3a22";ctx.beginPath();ctx.moveTo(96,wy+16+bobY);ctx.lineTo(268,wy+16+bobY);ctx.lineTo(238,wy+44+bobY);ctx.lineTo(126,wy+44+bobY);ctx.closePath();ctx.fill();
+  ctx.fillStyle="#7a4e2c";ctx.fillRect(96,wy+10+bobY,172,9);
+  lantern(118,wy-16+bobY,0.75,1);
+  const fx=178,fy=wy-6+bobY;
+  ctx.strokeStyle="#0d1830";ctx.lineWidth=13;ctx.lineCap="round";
+  ctx.beginPath();ctx.moveTo(fx,fy);ctx.lineTo(fx+4,fy-42);ctx.stroke();           // torso
+  ctx.beginPath();ctx.moveTo(fx,fy);ctx.lineTo(fx+30,fy+2);ctx.lineTo(fx+34,fy+16);ctx.stroke(); // leg
+  ctx.fillStyle="#f2c79b";ctx.beginPath();ctx.arc(fx+6,fy-56,13,0,6.29);ctx.fill(); // head
+  ctx.fillStyle="#ff6b5e";ctx.beginPath();ctx.arc(fx+6,fy-60,14,Math.PI,0);ctx.fill();ctx.fillRect(fx-12,fy-62,38,5); // cap
+  ctx.strokeStyle="#0d1830";ctx.lineWidth=9;
+  ctx.beginPath();ctx.moveTo(fx+4,fy-38);ctx.lineTo(fx+34,fy-26);ctx.stroke();     // arm
+  // rod (bends with tension / power)
+  const tip=rodTip();tip.y+=bobY;
+  const bend=G.state==="reel"?G.tension*0.55:G.state==="power"?G.power*0.3:8;
+  ctx.strokeStyle="#3a2413";ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(fx+30,fy-28);
+  ctx.quadraticCurveTo(232,tip.y-26+bend*0.4,tip.x,tip.y+bend*0.55);ctx.stroke();
+  const realTip={x:tip.x,y:tip.y+bend*0.55};
+  // aim prediction
+  if(G.state==="aim"||G.state==="power"){
+    const p=G.state==="power"?G.power:55,land=castLanding(G.angle,p);
+    ctx.fillStyle="#ffd166";
+    for(let i=1;i<=16;i++){const u=i/16,px=realTip.x+(land.x-realTip.x)*u,
+      py=realTip.y+(wy+6-realTip.y)*u-Math.sin(u*Math.PI)*(70+G.angle*1.9);
+      ctx.globalAlpha=1-u*0.4;ctx.beginPath();ctx.arc(px,py,4.4-u*1.6,0,6.29);ctx.fill();
+      ctx.strokeStyle="rgba(20,30,50,.7)";ctx.lineWidth=1;ctx.stroke()}
+    ctx.globalAlpha=1;
+    ctx.strokeStyle="#ffd166";ctx.lineWidth=3;ctx.beginPath();ctx.ellipse(land.x,wy+7,26,7,0,0,6.29);ctx.stroke();
+    panel(land.x-64,wy-44,128,30);txt(land.zone+" • "+G.angle+"°",land.x,wy-29,15,"#ffd166","center");
+  }
+  // flight / line / bobber / hooked fish
+  let lineTo=null;
+  if(G.state==="flight"){const f=G.flight,u=f.t;
+    lineTo={x:f.x0+(f.x1-f.x0)*u,y:f.y0+(f.y1-f.y0)*u-Math.sin(u*Math.PI)*f.h};}
+  else if(G.bobber)lineTo={x:G.bobber.x,y:G.bobber.y+Math.sin(G.t*3)*2.5};
+  if(lineTo){
+    ctx.strokeStyle="rgba(255,255,255,.85)";ctx.lineWidth=1.8;ctx.beginPath();ctx.moveTo(realTip.x,realTip.y);
+    const sag=G.state==="reel"?-G.tension*0.35:26;
+    ctx.quadraticCurveTo((realTip.x+lineTo.x)/2,Math.min(realTip.y,lineTo.y)+sag,lineTo.x,lineTo.y);ctx.stroke();
+    ctx.fillStyle="#ff6b5e";ctx.beginPath();ctx.arc(lineTo.x,lineTo.y,6,0,6.29);ctx.fill();
+    ctx.fillStyle="#fff";ctx.beginPath();ctx.arc(lineTo.x,lineTo.y-3,3.4,0,6.29);ctx.fill();
+  }
+  if(G.state==="wait"&&G.bobber){ // approaching shadow
+    const u=clamp(1-G.waitT/2.5,0,1),sx=G.bobber.x+150*(1-u)+Math.sin(G.t*5)*8;
+    drawFishShape(sx,wy+52,1.05,"rgba(6,24,36,.9)",true,G.t*9,0.95);
+  }
+  if(G.state==="bite"&&G.bobber){
+    const pulse=1+Math.sin(G.t*22)*0.18;
+    ctx.strokeStyle="#ffd166";ctx.lineWidth=4;ctx.beginPath();ctx.arc(G.bobber.x,G.bobber.y,26*pulse,0,6.29);ctx.stroke();
+    txt("!",G.bobber.x,G.bobber.y-58,64,"#ffd166","center");
+    txt("TEKAN SEKARANG!",G.bobber.x,G.bobber.y-96,17,"#fff","center");
+  }
+  if(G.state==="reel"&&G.species){
+    const fx2=250+G.fishDist*5.6,fy2=wy+58+Math.sin(G.t*7)*7;
+    const tilt=G.surgePhase==="warn"?-0.35:G.surgePhase==="surge"?-0.6:0;
+    ctx.save();ctx.translate(fx2,fy2);ctx.rotate(tilt);ctx.translate(-fx2,-fy2);
+    drawFishShape(fx2,fy2,1.35,G.species.color,true,G.t*13,0.96);ctx.restore();
+    if(G.surgePhase==="warn"){txt("SURGE! SIAP LEPAS →",fx2,fy2-52,19,"#ffb347","center");
+      ctx.strokeStyle="#ffb347";ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(fx2+50,fy2-24);ctx.lineTo(fx2+110,fy2-24);ctx.stroke()}
+    if(G.surgePhase==="surge")txt("SURGE!! LEPAS!",fx2,fy2-52,22,"#ff6b5e","center");
+  }
+  for(const r of G.ripples){ctx.strokeStyle="rgba(190,240,255,"+Math.max(r.a,0)+")";ctx.lineWidth=2;
+    ctx.beginPath();ctx.ellipse(r.x,r.y,r.r,r.r*0.28,0,0,6.29);ctx.stroke()}
+  for(const p of G.particles){ctx.globalAlpha=clamp(p.life,0,1);ctx.fillStyle=p.col;ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,6.29);ctx.fill()}
+  ctx.globalAlpha=1;
+  // foreground posts bokeh
+  ctx.fillStyle="rgba(5,10,22,.88)";ctx.fillRect(18,392,16,148);ctx.fillRect(926,378,18,162);
+  lantern(26,398,1.25,3);lantern(935,384,1.35,5);
+  drawHUD(wy);
+  if(G.state==="catch"&&G.card)drawCatchCard();
+  if(G.state==="miss"&&G.card){panel(280,196,400,86);txt(G.card.title,480,232,21,"#ff9d94","center");
+    txt("Kombo reset • sisa lemparan "+G.castsLeft,480,260,14,"#cfe6ff","center")}
+  if(G.state==="end")drawEnd();
+  if(G.titleT>0&&G.state!=="end"){ctx.globalAlpha=clamp(G.titleT,0,1);
+    ctx.shadowColor="rgba(0,0,0,.65)";ctx.shadowBlur=10;
+    txt("LOWTIDE RELICS",408,116,42,"#fff7dd","center");
+    txt("Mancing di pasar kota tenggelam — pasang naik tiap tangkapan",408,148,15,"#cfe6ff","center");
+    ctx.shadowBlur=0;ctx.globalAlpha=1}
+  if(G.paused){ctx.fillStyle="rgba(4,8,18,.6)";ctx.fillRect(0,0,W,H);txt("⏸ PAUSE — P untuk lanjut",480,270,34,"#fff","center")}
+  ctx.restore();
+}
+function drawHUD(wy){
+  panel(14,12,196,58);txt("SKOR "+G.score,28,34,22,"#ffd166");
+  txt("🔥 kombo ×"+comboMult(Math.max(G.combo,1)).toFixed(1).replace(".",",")+"  ("+G.combo+" beruntun)",28,56,13,"#ffb3ab");
+  panel(352,12,256,58);
+  txt("🪝 × "+G.castsLeft+" lemparan",480,32,19,"#fff","center");
+  txt("🌕 Pasang: "+TIDES[G.tide]+"  "+"●".repeat(G.tide+1)+"○".repeat(3-G.tide),480,55,14,"#9be7ff","center");
+  // bait shop (clickable)
+  panel(692,12,254,58);txt("TOKO UMPAN (1/2/3)",819,26,11,"#9be7ff","center");
+  BAITS.forEach((b,i)=>{const x=702+i*82;const sel=G.bait===b.id;
+    ctx.fillStyle=sel?"#ffb347":"rgba(255,255,255,.12)";rr(x,36,76,28,8);ctx.fill();
+    txt((i+1)+" "+b.name,x+38,50,12,sel?"#231303":"#fff","center")});
+  // collection log
+  panel(14,78,196,104);txt("LOG TANGKAPAN "+Object.keys(G.caught).length+"/11",26,94,12,"#9be7ff");
+  if(G.log.length===0)txt("Belum ada — bidik bayangan ikan!",26,118,12,"#cfe6ff");
+  G.log.slice(0,4).forEach((l,i)=>txt(l.slice(0,30),26,116+i*17,12,i===0?"#fff":"#a9c4de"));
+  txt("A/D bidik • SPACE aksi • P pause • M mute",26,196,10,"rgba(255,255,255,.55)");
+  // bottom contextual meter
+  const mx=250,mw=460,my=492;
+  if(G.state==="power"||G.state==="aim"){
+    panel(mx-14,my-16,mw+28,46);txt("POWER",mx,my+6,12,"#9be7ff");
+    ctx.fillStyle="rgba(255,255,255,.14)";rr(mx+58,my-4,mw-58,18,8);ctx.fill();
+    const grd=ctx.createLinearGradient(mx,0,mx+mw,0);grd.addColorStop(0,"#5ef2d6");grd.addColorStop(.65,"#ffd166");grd.addColorStop(1,"#ff6b5e");
+    ctx.fillStyle=grd;if(G.power>0){rr(mx+58,my-4,(mw-58)*G.power/100,18,8);ctx.fill()}
+    txt(Math.round(G.power)+"",mx+mw-6,my+22,12,"#fff","right");
+  }else if(G.state==="reel"){
+    panel(mx-14,my-16,mw+28,46);txt("TENSION",mx,my+6,12,"#9be7ff");
+    const bx=mx+74,bw=mw-74;
+    ctx.fillStyle="#3a6ea5";rr(bx,my-4,bw*0.35,18,6);ctx.fill();
+    ctx.fillStyle="#37d67a";ctx.fillRect(bx+bw*0.35,my-4,bw*0.40,18);
+    ctx.fillStyle="#ffb347";ctx.fillRect(bx+bw*0.75,my-4,bw*0.15,18);
+    ctx.fillStyle="#ff6b5e";rr(bx+bw*0.90,my-4,bw*0.10,18,6);ctx.fill();
+    const nx=bx+bw*G.tension/100;ctx.fillStyle="#fff";ctx.beginPath();
+    ctx.moveTo(nx,my-12);ctx.lineTo(nx-7,my-22);ctx.lineTo(nx+7,my-22);ctx.closePath();ctx.fill();
+    ctx.fillRect(nx-2,my-6,4,22);
+    txt(G.species?G.species.name+" — jarak "+Math.ceil(G.fishDist):"",480,my+24,12,"#fff","center");
+  }
+  const hints={aim:"A/D atau gerak mouse: bidik • 1/2/3 umpan • TAHAN SPACE/klik = power",
+    power:"LEPAS untuk melempar! Zona dalam = ikan langka",
+    flight:"Umpan meluncur…",wait:"Tunggu bayangan menyambar umpan…",
+    bite:"TEKAN SEKARANG! <450ms = PERFECT ×1,5",
+    reel:G.holding?"TAHAN = gulung (tension naik) • LEPAS saat SURGE":"LEPAS = tension turun • TAHAN lagi di zona hijau",
+    catch:"Tertangkap! Pasang air naik 🌕",miss:"",end:""};
+  const hint=G.msgT>0?G.msg:(hints[G.state]||"");
+  if(hint&&G.state!=="end"){ctx.fillStyle="rgba(8,18,38,.82)";const w=ctx.measureText(hint).width;
+    rr(480-Math.max(w/2+90,190),436,Math.max(w+180,380),30,15);ctx.fill();
+    txt(hint,480,451,15,"#fff7dd","center")}
+}
+function drawCatchCard(){
+  const c=G.card,u=clamp((2.3-G.cardT)/0.35,0,1),x=520,y=210-(1-u)*70;
+  panel(x-230,y-78,460,168);
+  ctx.fillStyle=c.color;rr(x-230,y-78,460,10,5);ctx.fill();
+  txt(c.perfect?"★ PERFECT HOOK ★":"TERTANGKAP!",x,y-48,15,"#ffd166","center");
+  txt(c.name,x,y-14,38,"#fff","center");
+  txt(c.kg.toFixed(1).replace(".",",")+" kg   •   +"+c.pts+" poin",x,y+24,22,"#9be7ff","center");
+  const rc=c.rarity==="Legenda"?"#ff6b5e":c.rarity==="Relik"?"#ffb347":c.rarity==="Langka"?"#c3a6ff":"#37d67a";
+  ctx.fillStyle=rc;rr(x-62,y+44,124,28,14);ctx.fill();txt(c.rarity.toUpperCase(),x,y+58,14,"#101c33","center");
+  // jumping fish arc, left of card so it stays visible
+  const ju=clamp((2.3-G.cardT)/1.15,0,1),jx=150+ju*150,jy=waterY()-Math.sin(ju*Math.PI)*165;
+  drawFishShape(jx,jy,1.55,c.color,false,G.t*16,1);
+}
+function drawEnd(){
+  ctx.fillStyle="rgba(4,8,18,.55)";ctx.fillRect(0,0,W,H);
+  panel(250,92,460,356);
+  txt("LOWTIDE RELICS",480,132,32,"#fff7dd","center");
+  const title=G.score>=900?"👑 Legenda Lowtide":G.score>=550?"🌕 Penjaga Pasang":"🎣 Pemancing Atap";
+  txt(title,480,172,26,"#ffd166","center");
+  txt("Skor akhir  "+G.score,480,222,34,"#fff","center");
+  txt("Spesies unik  "+Object.keys(G.caught).length+" / 11",480,262,19,"#9be7ff","center");
+  txt(G.best?("Terbaik: "+G.best.name+" "+G.best.kg.toFixed(1)+"kg (+"+G.best.pts+")"):"Belum ada tangkapan",480,294,17,"#cfe6ff","center");
+  txt("Pasang terakhir: "+TIDES[G.tide],480,326,16,"#cfe6ff","center");
+  ctx.fillStyle="#ffb347";rr(370,360,220,48,14);ctx.fill();
+  txt("↻ MAIN LAGI (R)",480,384,19,"#231303","center");
+}
+/* ---------- input ---------- */
+function canvasPos(e){const r=cv.getBoundingClientRect();
+  const cx=(e.touches?e.touches[0].clientX:e.clientX),cy=(e.touches?e.touches[0].clientY:e.clientY);
+  return {x:(cx-r.left)/r.width*W,y:(cy-r.top)/r.height*H}}
+function baitAt(p){if(p.y>=36&&p.y<=64)for(let i=0;i<3;i++){const x=702+i*82;if(p.x>=x&&p.x<=x+76)return BAITS[i].id}return null}
+cv.addEventListener("mousemove",e=>{if(G.state!=="aim")return;const p=canvasPos(e);
+  G.angle=Math.round(clamp(25+(p.x-215)/745*45,25,70))});
+cv.addEventListener("mousedown",e=>{const p=canvasPos(e),b=baitAt(p);
+  if(b){G.bait=b;say("Umpan: "+BAITS.find(x=>x.id===b).name+" — "+BAITS.find(x=>x.id===b).desc);return}
+  if(G.state==="end"&&p.x>370&&p.x<590&&p.y>360&&p.y<408){G=freshState();return}press()});
+addEventListener("mouseup",release);
+cv.addEventListener("touchstart",e=>{e.preventDefault();const p=canvasPos(e),b=baitAt(p);
+  if(b){G.bait=b;return}
+  if(G.state==="aim")G.angle=Math.round(clamp(25+(p.x-215)/745*45,25,70));
+  if(G.state==="end"){G=freshState();return}press()},{passive:false});
+cv.addEventListener("touchmove",e=>{e.preventDefault();if(G.state==="aim"){const p=canvasPos(e);
+  G.angle=Math.round(clamp(25+(p.x-215)/745*45,25,70))}},{passive:false});
+cv.addEventListener("touchend",e=>{e.preventDefault();release()},{passive:false});
+addEventListener("keydown",e=>{
+  if(e.repeat)return;const k=e.key.toLowerCase();
+  if(k==="arrowleft"||k==="a")G.angle=clamp(G.angle-3,25,70);
+  else if(k==="arrowright"||k==="d")G.angle=clamp(G.angle+3,25,70);
+  else if(k==="1"||k==="2"||k==="3"){G.bait=BAITS[+k-1].id;say("Umpan: "+BAITS[+k-1].name)}
+  else if(k==="r")G=freshState();
+  else if(k==="p")G.paused=!G.paused;
+  else if(k==="m"){G.muted=!G.muted;say(G.muted?"Suara mati":"Suara hidup")}
+  else if(k===" "){e.preventDefault();press()}
+});
+addEventListener("keyup",e=>{if(e.key===" ")release()});
+let last=performance.now();
+function frame(now){const dt=Math.min((now-last)/1000,0.05);last=now;update(dt);draw();requestAnimationFrame(frame)}
+requestAnimationFrame(frame);
+window.__game={get state(){return G.state},get score(){return G.score},get castsLeft(){return G.castsLeft},
+ get seed(){return seed},forceBite(){if(G.state==="aim"){G.castsLeft--;G.zone="Dalam";G.bobber={x:760,y:waterY()+6};
+   G.species=pickSpecies("Dalam",G.bait,false,rng,G.tide);G.kg=+(G.species.kg[0]+rng()*(G.species.kg[1]-G.species.kg[0])).toFixed(1);G.state="wait";G.waitT=0.01}
+   else if(G.state==="wait")triggerBite()},
+ debug(){return {state:G.state,score:G.score,castsLeft:G.castsLeft,tide:TIDES[G.tide],combo:G.combo,
+   tension:Math.round(G.tension),fishDist:Math.round(G.fishDist),unique:Object.keys(G.caught).length,seed}}};
+</script></body></html>
